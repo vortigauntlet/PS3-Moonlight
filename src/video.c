@@ -171,8 +171,12 @@ static int ready_deep_frames = 0;
 // so the picture stays corrupt until the next IDR the host happens to send.
 // Ask for one -- but rate-limited, because a sustained overload would otherwise
 // turn into an IDR storm, and IDR frames are the largest frames there are.
+// A drop inside the window is not forgotten: idr_request_pending makes
+// ps3_video_submit_decode_unit() ask once the window has passed, so the
+// interval is also the longest the picture can stay corrupt.
 #define IDR_REQUEST_MIN_INTERVAL_US (2ULL * 1000 * 1000)
 static u64 last_idr_request_time = 0;
+static int idr_request_pending = 0;
 
 static int drop_frame_and_maybe_request_idr(void) {
   u64 now = sysGetSystemTime();
@@ -181,9 +185,11 @@ static int drop_frame_and_maybe_request_idr(void) {
 
   if (now - last_idr_request_time >= IDR_REQUEST_MIN_INTERVAL_US) {
     last_idr_request_time = now;
+    idr_request_pending = 0;
     return DR_NEED_IDR;
   }
 
+  idr_request_pending = 1;
   return DR_OK;
 }
 
@@ -210,6 +216,7 @@ static void reset_video_runtime_state(void) {
   log_jit_sum = log_jit_n = log_jit_max = 0;
   log_prev_rx_us = 0;
   last_idr_request_time = 0;
+  idr_request_pending = 0;
   submit_head = 0;
   submit_tail = 0;
   submit_count = 0;
@@ -763,6 +770,15 @@ static int ps3_video_submit_decode_unit(PDECODE_UNIT decodeUnit) {
       }
     }
     log_prev_rx_us = decodeUnit->receiveTimeUs;
+  }
+  // An earlier drop left the reference chain broken: an IDR from the host
+  // repairs it, otherwise drop this frame and request one once allowed.
+  if (idr_request_pending) {
+    if (decodeUnit->frameType == FRAME_TYPE_IDR) {
+      idr_request_pending = 0;
+    } else if (sysGetSystemTime() - last_idr_request_time >= IDR_REQUEST_MIN_INTERVAL_US) {
+      return drop_frame_and_maybe_request_idr();
+    }
   }
   if ((u32)decodeUnit->fullLength > VDEC_DECODE_BUF_MAX) {
     // An access unit larger than the hard ceiling.  Never clip it into the
